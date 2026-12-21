@@ -1,0 +1,116 @@
+{
+  "name": "docutools",
+  "version": "1.0.1",
+  "private": true,
+  "main": "expo-router/entry",
+  "scripts": {
+    "web": "expo start --web",
+    "export": "expo export --platform web",
+    "desktop": "npm run export && electron electron/main.cjs",
+    "dist": "npm run export && electron-builder",
+    "start": "expo start",
+    "dist:portable": "npm run export && electron-builder --win portable",
+    "dist:win": "npm run export && electron-builder --win",
+    "dist:mac": "npm run export && electron-builder --mac",
+    "dist:linux": "npm run export && electron-builder --linux",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "expo": "~54.0.0",
+    "expo-router": "~6.0.0",
+    "react": "19.1.0",
+    "react-dom": "19.1.0",
+    "react-native": "0.81.5",
+    "react-native-web": "~0.21.0",
+    "react-native-safe-area-context": "~5.6.0",
+    "react-native-screens": "~4.16.0",
+    "expo-linking": "~8.0.0",
+    "expo-constants": "~18.0.0",
+    "@expo/metro-runtime": "~6.1.0",
+    "pdf-lib": "^1.17.1",
+    "pdfjs-dist": "^4.10.38",
+    "exceljs": "^4.4.0",
+    "docx": "^9.5.0",
+    "mammoth": "^1.9.0",
+    "jszip": "^3.10.1",
+    "fast-xml-parser": "^5.3.0",
+    "@napi-rs/canvas": "^0.1.80"
+  },
+  "devDependencies": {
+    "electron": "^39.0.0",
+    "electron-builder": "^26.0.0",
+    "typescript": "~5.9.2",
+    "@types/react": "~19.1.0"
+  },
+  "build": {
+    "appId": "local.docutools.desktop",
+    "productName": "DocuTools",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        "portable",
+        "nsis"
+      ],
+      "extraResources": [
+        {
+          "from": "resources/binaries/win32",
+          "to": "binaries/win32",
+          "filter": [
+            "**/*"
+          ]
+        }
+      ]
+    },
+    "mac": {
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "extraResources": [
+        {
+          "from": "resources/binaries/darwin",
+          "to": "binaries/darwin",
+          "filter": [
+            "**/*"
+          ]
+        }
+      ]
+    },
+    "linux": {
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "extraResources": [
+        {
+          "from": "resources/binaries/linux",
+          "to": "binaries/linux",
+          "filter": [
+            "**/*"
+          ]
+        }
+      ]
+    },
+    "extraMetadata": {
+      "main": "electron/main.cjs"
+    },
+    "asar": true,
+    "portable": {
+      "artifactName": "${productName}-${version}-${arch}-Portable.${ext}"
+    },
+    "nsis": {
+      "artifactName": "${productName}-Setup-${version}-${arch}.${ext}",
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true
+    }
+  },
+  "description": "Offline document conversion and PDF optimization"
+}

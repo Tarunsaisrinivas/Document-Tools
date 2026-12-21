@@ -1,0 +1,9 @@
+{
+  "expo": {
+    "name": "DocuTools",
+    "slug": "docutools",
+    "scheme": "docutools",
+    "web": { "bundler": "metro", "output": "single" },
+    "plugins": ["expo-router"]
+  }
+}

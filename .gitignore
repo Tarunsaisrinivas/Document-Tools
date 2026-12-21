@@ -1,0 +1,26 @@
+# Dependencies
+node_modules/
+
+# Electron build outputs
+release/
+dist/
+out/
+build/
+*.exe
+*.asar
+
+# Expo
+.expo/
+.expo-shared/
+web-build/
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
+
+# TypeScript
+*.tsbuildinfo
