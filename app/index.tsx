@@ -10,24 +10,46 @@ import {
 import { Watermark, type WatermarkBridge } from "../components/watermark";
 import { Compression, type CompressionBridge } from "../components/compression";
 import { styles as s, iconStyles } from "./styles";
-const tools = [
-  ["excelPdf", "Excel to PDF"],
-  ["excelWord", "Excel to Word"],
-  ["wordPdf", "Word to PDF"],
-  ["pdfWord", "PDF to Word"],
-  ["pdfExcel", "PDF to Excel"],
-  ["pptPdf", "PPT to PDF"],
-  ["csvExcel", "CSV to Excel"],
-  ["htmlPdf", "HTML to PDF"],
-  ["textPdf", "Text to PDF"],
-  ["merge", "Merge PDF"],
-  ["split", "Split PDF"],
-  ["compress", "Compress PDF"],
-  ["unlock", "Unlock PDF"],
-  ["protect", "Protect PDF"],
-  ["rotate", "Rotate PDF"],
-  ["watermark", "Watermark PDF"],
-];
+import { Calculations } from "../components/Calculations";
+import { Photo } from "../components/Photo";
+import { Designer } from "../components/Designer";
+import { Choices, Button, u } from "../components/ui";
+const sections: Record<string, string[][]> = {
+  Calculations: [
+    ["calc", "Calculator", "+"],
+    ["units", "Unit converter", "⇄"],
+    ["area", "Area converter", "ft²"],
+    ["gst", "GST calculator", "%"],
+    ["invest", "Investment calculator", "↗"],
+  ],
+  Images: [
+    ["resize", "Image resizer", "⤢"],
+    ["crop", "Image cropper", "▣"],
+  ],
+  Design: [
+    ["invoice", "Invoice generator", "≡"],
+    ["letter", "Letterhead designer", "Aa"],
+  ],
+  Documents: [
+    ["excelPdf", "Excel to PDF"],
+    ["excelWord", "Excel to Word"],
+    ["wordPdf", "Word to PDF"],
+    ["pdfWord", "PDF to Word"],
+    ["pdfExcel", "PDF to Excel"],
+    ["pptPdf", "PPT to PDF"],
+    ["csvExcel", "CSV to Excel"],
+    ["htmlPdf", "HTML to PDF"],
+    ["textPdf", "Text to PDF"],
+    ["merge", "Merge PDF"],
+    ["split", "Split PDF"],
+    ["compress", "Compress PDF"],
+    ["unlock", "Unlock PDF"],
+    ["protect", "Protect PDF"],
+    ["rotate", "Rotate PDF"],
+    ["watermark", "Watermark PDF"],
+  ],
+};
+const tools = Object.values(sections).flat();
 const options: Record<string, string> = {
   split: "Page range (1-3)",
   rotate: "Angle (90, 180, 270)",
@@ -60,9 +82,19 @@ export default function Home() {
     .desktop;
   const cardSize =
     width > 900 ? s.cardLarge : width > 550 ? s.cardMedium : s.cardSmall;
-  const filteredTools = tools.filter((item) =>
-    item[1].toLowerCase().includes(query.toLowerCase()),
-  );
+  const [category, choose] = useState("All");
+  const matches = Object.entries(sections)
+    .map(([name, list]) => ({
+      name,
+      list: list.filter(
+        ([id, label]) =>
+          (query.trim() || category === "All" || category === name) &&
+          (label + " " + name + " " + id)
+            .toLowerCase()
+            .includes(query.trim().toLowerCase()),
+      ),
+    }))
+    .filter((x) => x.list.length);
   const selectedTool = tools.find((item) => item[0] === tool);
   const isPasswordTool = tool === "unlock" || tool === "protect";
   const locked = busy || picking;
@@ -99,6 +131,33 @@ export default function Home() {
       if (isPasswordTool) setOption("");
     }
   }
+  if (selectedTool && !sections.Documents.includes(selectedTool))
+    return (
+      <ScrollView
+        key={tool}
+        keyboardShouldPersistTaps="handled"
+        style={s.root}
+        contentContainerStyle={[
+          s.content,
+          {
+            padding: width < 600 ? 14 : 32,
+            maxWidth: sections.Design.includes(selectedTool) ? 1220 : 760,
+          },
+        ]}
+      >
+        <View style={u.row}>
+          <Button name="← All tools" on={() => selectTool("")} />
+          <Text style={s.heading}>{selectedTool[1]}</Text>
+        </View>
+        {sections.Images.includes(selectedTool) ? (
+          <Photo crop={tool === "crop"} />
+        ) : sections.Design.includes(selectedTool) ? (
+          <Designer invoice={tool === "invoice"} />
+        ) : (
+          <Calculations id={tool} />
+        )}
+      </ScrollView>
+    );
   if (tool === "compress") {
     return (
       <ScrollView style={s.root} contentContainerStyle={s.content}>
@@ -115,7 +174,11 @@ export default function Home() {
     );
   }
   return (
-    <ScrollView style={s.root} contentContainerStyle={s.content}>
+    <ScrollView
+      style={s.root}
+      keyboardShouldPersistTaps="handled"
+      contentContainerStyle={[s.content, width < 600 && { padding: 14 }]}
+    >
       <Text style={s.brand}>DocuTools</Text>
       <Text style={s.sub}>OFFLINE DOCUMENT WORKSPACE</Text>
       {!bridge && (
@@ -123,29 +186,49 @@ export default function Home() {
       )}
       {!tool ? (
         <>
-          <Text style={s.heading}>All document tools</Text>
+          <Choices
+            items={["All", ...Object.keys(sections)]}
+            value={category}
+            set={(v) => {
+              choose(v);
+              setQuery("");
+            }}
+          />
           <TextInput
             style={s.input}
-            placeholder="Search tools"
+            placeholder="Search all tools"
             value={query}
             onChangeText={setQuery}
           />
-          <View style={s.grid}>
-            {filteredTools.map(([id, name], index) => (
-              <Pressable
-                key={id}
-                style={[s.card, cardSize]}
-                onPress={() => selectTool(id)}
-              >
-                <Text
-                  style={[s.cardIcon, iconStyles[index % iconStyles.length]]}
-                >
-                  ▤
-                </Text>
-                <Text style={s.label}>{name}</Text>
-              </Pressable>
-            ))}
-          </View>
+          {!matches.length && <Text style={s.sub}>No matching tools</Text>}
+          {matches.map(({ name, list }) => (
+            <View key={name} style={{ gap: 12 }}>
+              <Text style={u.title}>{name}</Text>
+              <View style={s.grid}>
+                {list.map(([id, name, icon], index) => (
+                  <Pressable
+                    key={id}
+                    style={({ pressed }) => [
+                      s.card,
+                      width < 550 ? { width: "48%", padding: 12 } : cardSize,
+                      pressed && { backgroundColor: "#dff3ef" },
+                    ]}
+                    onPress={() => selectTool(id)}
+                  >
+                    <Text
+                      style={[
+                        s.cardIcon,
+                        iconStyles[index % iconStyles.length],
+                      ]}
+                    >
+                      {icon || "▤"}
+                    </Text>
+                    <Text style={s.label}>{name}</Text>
+                  </Pressable>
+                ))}
+              </View>
+            </View>
+          ))}
         </>
       ) : (
         <>

@@ -1,3 +1,5 @@
+const path = require("node:path");
+const { createHash } = require("node:crypto");
 const fs = require("node:fs/promises");
 const { inflateSync, deflateSync } = require("node:zlib");
 
@@ -6,6 +8,7 @@ const {
     PDFRawStream,
     PDFName,
     PDFNumber,
+    PDFRef,
     PDFDict,
     PDFArray,
 } = require("pdf-lib");
@@ -40,6 +43,8 @@ const IMAGE_PROFILES = [
     { quality: 70, scale: 0.65 },
     { quality: 60, scale: 0.5 },
     { quality: 50, scale: 0.4 },
+    { quality: 42, scale: 0.33 },
+    { quality: 35, scale: 0.25 },
 ];
 
 const PAGE_PROFILES = [
@@ -63,9 +68,8 @@ let pdfjsPromise;
 
 async function getPdfJs() {
     if (!pdfjsPromise) {
-        pdfjsPromise = import(
-            "pdfjs-dist/legacy/build/pdf.mjs"
-        );
+        pdfjsPromise =
+            import("pdfjs-dist/legacy/build/pdf.mjs");
     }
 
     return pdfjsPromise;
@@ -113,9 +117,7 @@ function getString(dict, key) {
 function getNumber(dict, key) {
     const value = getValue(dict, key);
 
-    return value instanceof PDFNumber
-        ? value.asNumber()
-        : 0;
+    return value instanceof PDFNumber ? value.asNumber() : 0;
 }
 
 function hasValue(dict, key) {
@@ -129,10 +131,7 @@ function getFilter(dict) {
         return filter.toString();
     }
 
-    if (
-        filter instanceof PDFArray &&
-        filter.size() === 1
-    ) {
+    if (filter instanceof PDFArray && filter.size() === 1) {
         return filter.lookup(0)?.toString();
     }
 
@@ -191,12 +190,76 @@ function hasSignature(doc) {
 // LOSSLESS STREAM OPTIMIZATION
 // ==================================================
 
+// Merge only byte-identical image XObjects with identical dictionaries.
+// Rewrite references in nested resource dictionaries before dropping copies.
+function mergeImages(context) {
+    const images = new Map();
+    const copies = new Map();
+    const objects = context.enumerateIndirectObjects();
+    for (const [ref, stream] of objects) {
+        if (
+            !(stream instanceof PDFRawStream) ||
+            getString(stream.dict, "Subtype") !== "/Image" ||
+            hasValue(stream.dict, "StructParent") ||
+            hasValue(stream.dict, "F")
+        )
+            continue;
+
+        const bytes = stream.getContents();
+        const key =
+            stream.dict.toString() +
+            createHash("sha256").update(bytes).digest("hex");
+        const first = images.get(key);
+        if (
+            first &&
+            Buffer.compare(first.bytes, bytes) === 0
+        ) {
+            copies.set(ref, first.ref);
+        } else {
+            images.set(key, { ref, bytes });
+        }
+    }
+    if (!copies.size) return;
+    const visited = new Set();
+    function rewrite(obj) {
+        if (obj instanceof PDFRawStream) obj = obj.dict;
+        if (
+            !(
+                obj instanceof PDFDict ||
+                obj instanceof PDFArray
+            ) ||
+            visited.has(obj)
+        )
+            return;
+        visited.add(obj);
+        function replace(key, value) {
+            if (value instanceof PDFRef) {
+                if (copies.has(value))
+                    obj.set(key, copies.get(value));
+            } else rewrite(value);
+        }
+        if (obj instanceof PDFDict) {
+            for (const [key, value] of obj.entries())
+                replace(key, value);
+        } else {
+            for (let i = 0; i < obj.size(); i++)
+                replace(i, obj.get(i));
+        }
+    }
+    for (const [, obj] of objects) rewrite(obj);
+    for (const ref of copies.keys()) context.delete(ref);
+}
+
 function optimizeStreams(doc) {
     const context = doc.context;
 
+    mergeImages(context);
     let optimized = 0;
 
-    for (const [ref, stream] of context.enumerateIndirectObjects()) {
+    for (const [
+        ref,
+        stream,
+    ] of context.enumerateIndirectObjects()) {
         if (!(stream instanceof PDFRawStream)) {
             continue;
         }
@@ -212,7 +275,9 @@ function optimizeStreams(doc) {
             const type = getString(dict, "Type");
 
             if (
-                filter !== "/FlateDecode" ||
+                (hasValue(dict, "Filter") &&
+                    filter !== "/FlateDecode") ||
+                (!filter && hasValue(dict, "DecodeParms")) ||
                 type === "/XRef" ||
                 type === "/ObjStm" ||
                 hasValue(dict, "F") ||
@@ -223,19 +288,35 @@ function optimizeStreams(doc) {
 
             const original = stream.getContents();
 
-            const decoded = inflateSync(original, {
-                maxOutputLength: 64 * 1024 * 1024,
-            });
+            if (
+                !filter &&
+                (original.length < 64 ||
+                    original.length > 64 * 1024 * 1024)
+            )
+                continue;
+            const decoded = !filter
+                ? original
+                : inflateSync(original, {
+                      maxOutputLength: 64 * 1024 * 1024,
+                  });
 
             const compressed = deflateSync(decoded, {
                 level: 9,
             });
 
-            if (compressed.length >= original.length) {
+            if (
+                compressed.length + (filter ? 0 : 22) >=
+                original.length
+            ) {
                 continue;
             }
 
             const updated = dict.clone(context);
+            if (!filter)
+                updated.set(
+                    name("Filter"),
+                    name("FlateDecode"),
+                );
 
             updated.set(
                 name("Length"),
@@ -260,6 +341,84 @@ function optimizeStreams(doc) {
 // DECODE SUPPORTED EMBEDDED IMAGES
 // ==================================================
 
+// Reverse the row filters used by PNG predictors (PDF predictors 10-15).
+// Decode in place, retaining one filter byte per row until reconstruction.
+function decodePixels(
+    original,
+    dict,
+    width,
+    height,
+    channels,
+) {
+    let params = getValue(dict, "DecodeParms");
+    if (params instanceof PDFArray && params.size() === 1)
+        params = params.lookup(0);
+    if (params && !(params instanceof PDFDict)) return null;
+    const predictor = params
+        ? getNumber(params, "Predictor") || 1
+        : 1;
+    const stride = width * channels;
+    if (predictor === 1)
+        return inflateSync(original, {
+            maxOutputLength: stride * height,
+        });
+    if (
+        (getNumber(params, "Columns") || 1) !== width ||
+        (getNumber(params, "Colors") || 1) !== channels ||
+        (getNumber(params, "BitsPerComponent") || 8) !== 8 ||
+        (predictor !== 2 &&
+            (predictor < 10 || predictor > 15))
+    )
+        return null;
+
+    const rowSize = stride + (predictor === 2 ? 0 : 1);
+    const data = inflateSync(original, {
+        maxOutputLength: rowSize * height,
+    });
+    if (data.length !== rowSize * height) return null;
+    for (let y = 0; y < height; y++) {
+        const start = y * rowSize;
+        const filter = predictor === 2 ? 1 : data[start];
+        if (filter > 4) return null;
+        const offset = start + rowSize - stride;
+        for (let x = 0; x < stride; x++) {
+            const i = offset + x;
+            const a = x >= channels ? data[i - channels] : 0;
+            const b = y ? data[i - rowSize] : 0;
+            const c =
+                y && x >= channels
+                    ? data[i - rowSize - channels]
+                    : 0;
+            if (filter === 1) data[i] += a;
+            if (filter === 2) data[i] += b;
+            if (filter === 3) data[i] += (a + b) >> 1;
+            if (filter === 4) {
+                const p = a + b - c;
+                const pa = Math.abs(p - a),
+                    pb = Math.abs(p - b),
+                    pc = Math.abs(p - c);
+                data[i] +=
+                    pa <= pb && pa <= pc
+                        ? a
+                        : pb <= pc
+                          ? b
+                          : c;
+            }
+        }
+    }
+    if (rowSize !== stride) {
+        for (let y = 0; y < height; y++) {
+            const offset = y * rowSize + 1;
+            data.copyWithin(
+                y * stride,
+                offset,
+                offset + stride,
+            );
+        }
+    }
+    return data.subarray(0, stride * height);
+}
+
 async function decodeImage(stream) {
     const dict = stream.dict;
 
@@ -282,32 +441,24 @@ async function decodeImage(stream) {
         "FFilter",
     ];
 
-    if (
-        unsupportedKeys.some((key) =>
-            hasValue(dict, key),
-        )
-    ) {
+    if (unsupportedKeys.some((key) => hasValue(dict, key))) {
         return null;
     }
 
     const filter = getFilter(dict);
 
-    const colorSpace = getString(
-        dict,
-        "ColorSpace",
-    );
+    const colorSpace = getString(dict, "ColorSpace");
 
     const width = getNumber(dict, "Width");
     const height = getNumber(dict, "Height");
 
-    const bits = getNumber(
-        dict,
-        "BitsPerComponent",
-    );
+    const bits = getNumber(dict, "BitsPerComponent");
 
     if (
-        !width ||
-        !height ||
+        !Number.isInteger(width) ||
+        width <= 0 ||
+        !Number.isInteger(height) ||
+        height <= 0 ||
         width * height > 24000000 ||
         bits !== 8
     ) {
@@ -321,9 +472,7 @@ async function decodeImage(stream) {
         return null;
     }
 
-    const original = Buffer.from(
-        stream.getContents(),
-    );
+    const original = Buffer.from(stream.getContents());
 
     if (original.length < 8 * 1024) {
         return null;
@@ -348,24 +497,25 @@ async function decodeImage(stream) {
         return image;
     }
 
-    // Ordinary Flate images without special predictors.
+    // Flate-compressed RGB and grayscale pixels.
+    if (
+        filter === "/FlateDecode" ||
+        !hasValue(dict, "Filter")
+    ) {
+        const channels = colorSpace === "/DeviceGray" ? 1 : 3;
 
-    if (filter === "/FlateDecode") {
-        if (hasValue(dict, "DecodeParms")) {
-            return null;
-        }
+        const expectedLength = width * height * channels;
 
-        const channels =
-            colorSpace === "/DeviceGray" ? 1 : 3;
-
-        const expectedLength =
-            width * height * channels;
-
-        const decoded = inflateSync(original, {
-            maxOutputLength: expectedLength,
-        });
-
-        if (decoded.length !== expectedLength) {
+        const decoded = filter
+            ? decodePixels(
+                  original,
+                  dict,
+                  width,
+                  height,
+                  channels,
+              )
+            : original;
+        if (!decoded || decoded.length !== expectedLength) {
             return null;
         }
 
@@ -373,10 +523,7 @@ async function decodeImage(stream) {
 
         const ctx = canvas.getContext("2d");
 
-        const imageData = ctx.createImageData(
-            width,
-            height,
-        );
+        const imageData = ctx.createImageData(width, height);
 
         for (let i = 0; i < width * height; i++) {
             const sourceIndex = i * channels;
@@ -417,10 +564,26 @@ async function decodeImage(stream) {
 async function optimizeImages(doc, profile) {
     const context = doc.context;
 
+    // Soft masks are grayscale image streams, never RGB photo candidates.
+    const masks = new Set();
+    for (const [
+        ,
+        stream,
+    ] of context.enumerateIndirectObjects()) {
+        if (stream instanceof PDFRawStream) {
+            for (const key of ["Mask", "SMask"]) {
+                const mask = stream.dict.get(name(key));
+                if (mask instanceof PDFRef) masks.add(mask);
+            }
+        }
+    }
     let optimizedImages = 0;
     let savedBytes = 0;
 
-    for (const [ref, stream] of context.enumerateIndirectObjects()) {
+    for (const [
+        ref,
+        stream,
+    ] of context.enumerateIndirectObjects()) {
         if (!(stream instanceof PDFRawStream)) {
             continue;
         }
@@ -432,14 +595,14 @@ async function optimizeImages(doc, profile) {
         }
 
         try {
+            if (masks.has(ref)) continue;
             const image = await decodeImage(stream);
 
             if (!image) {
                 continue;
             }
 
-            const originalSize =
-                stream.getContents().length;
+            const originalSize = stream.getContents().length;
 
             const scale =
                 Math.max(image.width, image.height) < 600
@@ -466,13 +629,7 @@ async function optimizeImages(doc, profile) {
             ctx.imageSmoothingEnabled = true;
             ctx.imageSmoothingQuality = "high";
 
-            ctx.drawImage(
-                image,
-                0,
-                0,
-                width,
-                height,
-            );
+            ctx.drawImage(image, 0, 0, width, height);
 
             const compressed = await canvas.encode(
                 "jpeg",
@@ -485,25 +642,16 @@ async function optimizeImages(doc, profile) {
 
             const updated = dict.clone(context);
 
-            updated.set(
-                name("Width"),
-                PDFNumber.of(width),
-            );
+            updated.set(name("Width"), PDFNumber.of(width));
 
-            updated.set(
-                name("Height"),
-                PDFNumber.of(height),
-            );
+            updated.set(name("Height"), PDFNumber.of(height));
 
             updated.set(
                 name("Length"),
                 PDFNumber.of(compressed.length),
             );
 
-            updated.set(
-                name("Filter"),
-                name("DCTDecode"),
-            );
+            updated.set(name("Filter"), name("DCTDecode"));
 
             updated.set(
                 name("ColorSpace"),
@@ -524,8 +672,7 @@ async function optimizeImages(doc, profile) {
 
             optimizedImages++;
 
-            savedBytes +=
-                originalSize - compressed.length;
+            savedBytes += originalSize - compressed.length;
         } catch {
             // Preserve unsupported images.
         }
@@ -593,16 +740,11 @@ async function renderPages(pdf, profile) {
 
             const maxScale = Math.sqrt(
                 24000000 /
-                    (
-                        originalViewport.width *
-                        originalViewport.height
-                    ),
+                    (originalViewport.width *
+                        originalViewport.height),
             );
 
-            const scale = Math.min(
-                requestedScale,
-                maxScale,
-            );
+            const scale = Math.min(requestedScale, maxScale);
 
             const viewport = page.getViewport({
                 scale,
@@ -624,12 +766,7 @@ async function renderPages(pdf, profile) {
 
             context.fillStyle = "#ffffff";
 
-            context.fillRect(
-                0,
-                0,
-                width,
-                height,
-            );
+            context.fillRect(0, 0, width, height);
 
             await page.render({
                 canvasContext: context,
@@ -642,8 +779,7 @@ async function renderPages(pdf, profile) {
                 profile.quality,
             );
 
-            const embeddedImage =
-                await output.embedJpg(jpeg);
+            const embeddedImage = await output.embedJpg(jpeg);
 
             const newPage = output.addPage([
                 originalViewport.width,
@@ -668,9 +804,7 @@ async function renderPages(pdf, profile) {
         }
     }
 
-    return Buffer.from(
-        await output.save(SAVE_OPTIONS),
-    );
+    return Buffer.from(await output.save(SAVE_OPTIONS));
 }
 
 // ==================================================
@@ -690,9 +824,7 @@ async function compressPdf(file, options = {}) {
         5,
         Math.min(
             95,
-            Number.isFinite(requested)
-                ? requested
-                : 50,
+            Number.isFinite(requested) ? requested : 50,
         ),
     );
 
@@ -734,10 +866,7 @@ async function compressPdf(file, options = {}) {
 
     let resolution = null;
 
-    console.log(
-        "[Compression Engine] Mode:",
-        mode,
-    );
+    console.log("[Compression Engine] Mode:", mode);
 
     console.log(
         "[Compression Engine] Target:",
@@ -765,23 +894,17 @@ async function compressPdf(file, options = {}) {
 
         method = metadata.method;
 
-        qualityPreserved =
-            metadata.qualityPreserved ?? false;
+        qualityPreserved = metadata.qualityPreserved ?? false;
 
-        imageQuality =
-            metadata.imageQuality ?? 100;
+        imageQuality = metadata.imageQuality ?? 100;
 
-        imageScale =
-            metadata.imageScale ?? 1;
+        imageScale = metadata.imageScale ?? 1;
 
-        optimizedImages =
-            metadata.optimizedImages ?? 0;
+        optimizedImages = metadata.optimizedImages ?? 0;
 
-        rasterized =
-            metadata.rasterized ?? false;
+        rasterized = metadata.rasterized ?? false;
 
-        resolution =
-            metadata.resolution ?? null;
+        resolution = metadata.resolution ?? null;
 
         console.log(
             "[Compression Engine] New best:",
@@ -794,8 +917,7 @@ async function compressPdf(file, options = {}) {
     function getResult() {
         const compressedSize = best.length;
 
-        const savedBytes =
-            originalSize - compressedSize;
+        const savedBytes = originalSize - compressedSize;
 
         return {
             bytes: best,
@@ -803,16 +925,14 @@ async function compressPdf(file, options = {}) {
             compressedSize,
             savedBytes,
 
-            reduction:
-                (savedBytes / originalSize) * 100,
+            reduction: (savedBytes / originalSize) * 100,
 
             pages,
             method,
             target,
             targetSize,
 
-            targetAchieved:
-                compressedSize <= targetSize,
+            targetAchieved: compressedSize <= targetSize,
 
             qualityPreserved,
             imageQuality,
@@ -859,10 +979,7 @@ async function compressPdf(file, options = {}) {
         );
     }
 
-    if (
-        mode === "lossless" ||
-        best.length <= targetSize
-    ) {
+    if (mode === "lossless" || best.length <= targetSize) {
         return getResult();
     }
 
@@ -877,9 +994,11 @@ async function compressPdf(file, options = {}) {
     }
 
     if (mode === "recommended") {
-        profiles = IMAGE_PROFILES.slice(0, 4);
+        profiles = IMAGE_PROFILES.slice(0, 5);
     }
 
+    // Reuse the lossless pass, never a previous lossy candidate.
+    const losslessBytes = best;
     for (const profile of profiles) {
         try {
             console.log(
@@ -887,14 +1006,9 @@ async function compressPdf(file, options = {}) {
                 profile,
             );
 
-            const doc = await loadPdf(original);
+            const doc = await loadPdf(losslessBytes);
 
-            optimizeStreams(doc);
-
-            const result = await optimizeImages(
-                doc,
-                profile,
-            );
+            const result = await optimizeImages(doc, profile);
 
             console.log(
                 "[Compression Engine] Images optimized:",
@@ -914,8 +1028,7 @@ async function compressPdf(file, options = {}) {
                 qualityPreserved: false,
                 imageQuality: profile.quality,
                 imageScale: profile.scale,
-                optimizedImages:
-                    result.optimizedImages,
+                optimizedImages: result.optimizedImages,
             });
 
             if (best.length <= targetSize) {
@@ -937,8 +1050,7 @@ async function compressPdf(file, options = {}) {
     // to rebuild pages as images.
 
     const allowRasterization =
-        mode === "custom" ||
-        mode === "extreme";
+        mode === "custom" || mode === "extreme";
 
     if (!allowRasterization) {
         return getResult();
@@ -956,7 +1068,15 @@ async function compressPdf(file, options = {}) {
         loadingTask = pdfjs.getDocument({
             data: new Uint8Array(original),
 
-            useSystemFonts: true,
+            // Node's canvas renderer needs the bundled standard font outlines.
+            useSystemFonts: false,
+            standardFontDataUrl:
+                path.join(
+                    path.dirname(
+                        require.resolve("pdfjs-dist/package.json"),
+                    ),
+                    "standard_fonts",
+                ) + path.sep,
             isEvalSupported: false,
 
             CanvasFactory: NodeCanvasFactory,
@@ -983,8 +1103,7 @@ async function compressPdf(file, options = {}) {
                 );
 
                 await consider(candidate, {
-                    method:
-                        `Target-based page compression (${profile.dpi} DPI)`,
+                    method: `Target-based page compression (${profile.dpi} DPI)`,
 
                     qualityPreserved: false,
 
