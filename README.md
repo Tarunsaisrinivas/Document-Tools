@@ -1,5 +1,22 @@
-# DocuTools cross-platform revision
-Run `pnpm install` then `pnpm run desktop`. Electron selects its runtime for the host OS. No LibreOffice or Ghostscript required. DOCX and XLSX use basic HTML rendering; PPTX exports slide text in numeric file order, not slide artwork or exact presentation order. Compression is lossless reserialization and may not shrink files. Legacy Office formats unsupported. Protect/unlock still require the complete bundled QPDF runtime in the existing resources path; they are not standalone yet. No database. Build with dist:portable (Windows), dist:mac (macOS), dist:linux (Linux) on the corresponding OS. Syntax checked only; dependencies and runtime conversions not tested here.
 
-## Advanced compression
-Run pnpm install and pnpm run desktop. Choose Compress PDF, select one file, select a target or lossless mode, then Compress & preview size and Save compressed PDF. Actual sizes are measured before saving. The target is best effort. Image-based mode rasterizes pages and loses searchable text, forms, links, signatures and accessibility information. Lossless mode may not reduce file size and rewriting can invalidate signatures. The npm canvas dependency ships platform-specific native binaries; no separate LibreOffice or Ghostscript installation is needed for compression. QPDF is still required for the separate protect/unlock tools. Runtime tests on target OS are pending.
+## Download DocuTools
+
+Download the latest version for your operating system.
+
+### Windows
+- Windows Installer (.exe)
+- Windows Portable (.exe)
+
+### macOS
+- macOS Disk Image (.dmg)
+- macOS ZIP (.zip)
+
+### Linux
+- AppImage
+- Debian Package (.deb)
+
+### Download Latest Release
+
+https://github.com/tarunsaisrinivas/Document-Tools/releases/latest
+
+All releases and previous versions are available on our GitHub Releases page.

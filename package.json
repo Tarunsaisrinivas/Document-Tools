@@ -13,6 +13,7 @@
     "dist:win": "npm run export && electron-builder --win",
     "dist:mac": "npm run export && electron-builder --mac",
     "dist:linux": "npm run export && electron-builder --linux",
+    "release:build": "npm run export && electron-builder",
     "test:compression": "node --test tests/compression.cjs",
     "typecheck": "tsc --noEmit"
   },
@@ -65,6 +66,7 @@
         "portable",
         "nsis"
       ],
+      "artifactName": "${productName}-${version}-${arch}-Portable.${ext}",
       "extraResources": [
         {
           "from": "resources/binaries/win32",
@@ -80,6 +82,7 @@
         "dmg",
         "zip"
       ],
+      "artifactName": "${productName}-${version}-macOS-${arch}.${ext}",
       "extraResources": [
         {
           "from": "resources/binaries/darwin",
@@ -95,6 +98,8 @@
         "AppImage",
         "deb"
       ],
+      "artifactName": "${productName}-${version}-Linux-${arch}.${ext}",
+      "category": "Utility",
       "extraResources": [
         {
           "from": "resources/binaries/linux",
@@ -109,14 +114,12 @@
       "main": "electron/main.cjs"
     },
     "asar": true,
-    "portable": {
-      "artifactName": "${productName}-${version}-${arch}-Portable.${ext}"
-    },
     "nsis": {
       "artifactName": "${productName}-Setup-${version}-${arch}.${ext}",
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
-      "createDesktopShortcut": true
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
     }
   },
   "description": "Offline document conversion and PDF optimization"
