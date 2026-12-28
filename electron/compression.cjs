@@ -1,4 +1,4 @@
-const path = require("node:path");
+const { prune, subsetFonts } = require("./pdf-resources.cjs");
 const { createHash } = require("node:crypto");
 const fs = require("node:fs/promises");
 const { inflateSync, deflateSync } = require("node:zlib");
@@ -16,16 +16,7 @@ const {
 const {
     createCanvas,
     loadImage,
-    DOMMatrix,
-    ImageData,
-    Path2D,
 } = require("@napi-rs/canvas");
-
-// Required by PDF.js in the Electron main process.
-
-globalThis.DOMMatrix ??= DOMMatrix;
-globalThis.ImageData ??= ImageData;
-globalThis.Path2D ??= Path2D;
 
 const name = (value) => PDFName.of(value);
 
@@ -46,38 +37,6 @@ const IMAGE_PROFILES = [
     { quality: 42, scale: 0.33 },
     { quality: 35, scale: 0.25 },
 ];
-
-const PAGE_PROFILES = [
-    { dpi: 180, quality: 90 },
-    { dpi: 150, quality: 85 },
-    { dpi: 144, quality: 80 },
-    { dpi: 120, quality: 75 },
-    { dpi: 110, quality: 70 },
-    { dpi: 96, quality: 65 },
-    { dpi: 85, quality: 60 },
-    { dpi: 72, quality: 55 },
-    { dpi: 60, quality: 45 },
-    { dpi: 48, quality: 35 },
-];
-
-let pdfjsPromise;
-
-// ==================================================
-// LOAD PDF.JS
-// ==================================================
-
-async function getPdfJs() {
-    if (!pdfjsPromise) {
-        pdfjsPromise =
-            import("pdfjs-dist/legacy/build/pdf.mjs");
-    }
-
-    return pdfjsPromise;
-}
-
-// ==================================================
-// LOAD PDF
-// ==================================================
 
 async function loadPdf(bytes) {
     return PDFDocument.load(bytes, {
@@ -190,16 +149,30 @@ function hasSignature(doc) {
 // LOSSLESS STREAM OPTIMIZATION
 // ==================================================
 
-// Merge only byte-identical image XObjects with identical dictionaries.
+// Merge only identical images, embedded fonts and Unicode maps.
 // Rewrite references in nested resource dictionaries before dropping copies.
-function mergeImages(context) {
-    const images = new Map();
+function mergeResources(context, dictionaries) {
+    const resources = new Set();
+    for (const dict of dictionaries) {
+        for (const k of [
+            "FontFile",
+            "FontFile2",
+            "FontFile3",
+            "ToUnicode",
+        ]) {
+            const ref = dict.get(name(k));
+            if (ref instanceof PDFRef) resources.add(ref);
+        }
+    }
+    const unique = new Map();
     const copies = new Map();
     const objects = context.enumerateIndirectObjects();
     for (const [ref, stream] of objects) {
         if (
             !(stream instanceof PDFRawStream) ||
-            getString(stream.dict, "Subtype") !== "/Image" ||
+            (!resources.has(ref) &&
+                getString(stream.dict, "Subtype") !==
+                    "/Image") ||
             hasValue(stream.dict, "StructParent") ||
             hasValue(stream.dict, "F")
         )
@@ -209,17 +182,17 @@ function mergeImages(context) {
         const key =
             stream.dict.toString() +
             createHash("sha256").update(bytes).digest("hex");
-        const first = images.get(key);
+        const first = unique.get(key);
         if (
             first &&
             Buffer.compare(first.bytes, bytes) === 0
         ) {
             copies.set(ref, first.ref);
         } else {
-            images.set(key, { ref, bytes });
+            unique.set(key, { ref, bytes });
         }
     }
-    if (!copies.size) return;
+    if (!copies.size) return 0;
     const visited = new Set();
     function rewrite(obj) {
         if (obj instanceof PDFRawStream) obj = obj.dict;
@@ -248,12 +221,12 @@ function mergeImages(context) {
     }
     for (const [, obj] of objects) rewrite(obj);
     for (const ref of copies.keys()) context.delete(ref);
+    return copies.size;
 }
 
 function optimizeStreams(doc) {
     const context = doc.context;
 
-    mergeImages(context);
     let optimized = 0;
 
     for (const [
@@ -447,7 +420,13 @@ async function decodeImage(stream) {
 
     const filter = getFilter(dict);
 
-    const colorSpace = getString(dict, "ColorSpace");
+    const cs = getValue(dict, "ColorSpace");
+    const iccRGB =
+        cs instanceof PDFArray &&
+        String(cs.lookup(0)) === "/ICCBased" &&
+        cs.lookup(1) instanceof PDFRawStream &&
+        getNumber(cs.lookup(1).dict, "N") === 3;
+    const colorSpace = iccRGB ? "/DeviceRGB" : String(cs);
 
     const width = getNumber(dict, "Width");
     const height = getNumber(dict, "Height");
@@ -606,7 +585,19 @@ async function optimizeImages(doc, profile) {
 
             const scale =
                 Math.max(image.width, image.height) < 600
-                    ? 1
+                    ? profile.quality >= 60
+                        ? 1
+                        : Math.min(
+                              1,
+                              Math.max(
+                                  profile.scale,
+                                  240 /
+                                      Math.max(
+                                          image.width,
+                                          image.height,
+                                      ),
+                              ),
+                          )
                     : profile.scale;
 
             const width = Math.max(
@@ -653,10 +644,16 @@ async function optimizeImages(doc, profile) {
 
             updated.set(name("Filter"), name("DCTDecode"));
 
-            updated.set(
-                name("ColorSpace"),
-                name("DeviceRGB"),
-            );
+            if (
+                !(
+                    getValue(dict, "ColorSpace") instanceof
+                    PDFArray
+                )
+            )
+                updated.set(
+                    name("ColorSpace"),
+                    name("DeviceRGB"),
+                );
 
             updated.set(
                 name("BitsPerComponent"),
@@ -682,129 +679,6 @@ async function optimizeImages(doc, profile) {
         optimizedImages,
         savedBytes,
     };
-}
-
-// ==================================================
-// PDF.JS CANVAS FACTORY
-// ==================================================
-
-class NodeCanvasFactory {
-    create(width, height) {
-        const canvas = createCanvas(
-            Math.ceil(width),
-            Math.ceil(height),
-        );
-
-        return {
-            canvas,
-            context: canvas.getContext("2d"),
-        };
-    }
-
-    reset(target, width, height) {
-        target.canvas.width = Math.ceil(width);
-        target.canvas.height = Math.ceil(height);
-    }
-
-    destroy(target) {
-        target.canvas.width = 0;
-        target.canvas.height = 0;
-
-        target.canvas = null;
-        target.context = null;
-    }
-}
-
-// ==================================================
-// RENDER PDF PAGES
-// ==================================================
-
-async function renderPages(pdf, profile) {
-    const output = await PDFDocument.create();
-
-    for (
-        let pageNumber = 1;
-        pageNumber <= pdf.numPages;
-        pageNumber++
-    ) {
-        const page = await pdf.getPage(pageNumber);
-
-        try {
-            const originalViewport = page.getViewport({
-                scale: 1,
-            });
-
-            const requestedScale = profile.dpi / 72;
-
-            // Limit memory usage for very large pages.
-
-            const maxScale = Math.sqrt(
-                24000000 /
-                    (originalViewport.width *
-                        originalViewport.height),
-            );
-
-            const scale = Math.min(requestedScale, maxScale);
-
-            const viewport = page.getViewport({
-                scale,
-            });
-
-            const width = Math.max(
-                1,
-                Math.ceil(viewport.width),
-            );
-
-            const height = Math.max(
-                1,
-                Math.ceil(viewport.height),
-            );
-
-            const canvas = createCanvas(width, height);
-
-            const context = canvas.getContext("2d");
-
-            context.fillStyle = "#ffffff";
-
-            context.fillRect(0, 0, width, height);
-
-            await page.render({
-                canvasContext: context,
-                viewport,
-                background: "#ffffff",
-            }).promise;
-
-            const jpeg = await canvas.encode(
-                "jpeg",
-                profile.quality,
-            );
-
-            const embeddedImage = await output.embedJpg(jpeg);
-
-            const newPage = output.addPage([
-                originalViewport.width,
-                originalViewport.height,
-            ]);
-
-            newPage.drawImage(embeddedImage, {
-                x: 0,
-                y: 0,
-                width: originalViewport.width,
-                height: originalViewport.height,
-            });
-
-            console.log(
-                `[Compression] Rendered page ${pageNumber}/${pdf.numPages}`,
-            );
-
-            canvas.width = 0;
-            canvas.height = 0;
-        } finally {
-            page.cleanup();
-        }
-    }
-
-    return Buffer.from(await output.save(SAVE_OPTIONS));
 }
 
 // ==================================================
@@ -862,9 +736,15 @@ async function compressPdf(file, options = {}) {
 
     let optimizedImages = 0;
 
-    let rasterized = false;
-
-    let resolution = null;
+    let stats = {};
+    let hasImages = source.context
+        .enumerateIndirectObjects()
+        .some(
+            ([, stream]) =>
+                stream instanceof PDFRawStream &&
+                getString(stream.dict, "Subtype") ===
+                    "/Image",
+        );
 
     console.log("[Compression Engine] Mode:", mode);
 
@@ -875,12 +755,19 @@ async function compressPdf(file, options = {}) {
 
     // Validate candidates before accepting them.
 
-    async function consider(candidate, metadata) {
+    async function consider(
+        candidate,
+        metadata,
+        preferQuality = false,
+    ) {
         if (!candidate?.length) {
             return false;
         }
 
-        if (candidate.length >= best.length) {
+        if (
+            candidate.length >= best.length &&
+            !(preferQuality && candidate.length <= targetSize)
+        ) {
             return false;
         }
 
@@ -901,10 +788,6 @@ async function compressPdf(file, options = {}) {
         imageScale = metadata.imageScale ?? 1;
 
         optimizedImages = metadata.optimizedImages ?? 0;
-
-        rasterized = metadata.rasterized ?? false;
-
-        resolution = metadata.resolution ?? null;
 
         console.log(
             "[Compression Engine] New best:",
@@ -938,8 +821,9 @@ async function compressPdf(file, options = {}) {
             imageQuality,
             imageScale,
             optimizedImages,
-            rasterized,
-            resolution,
+            ...stats,
+            hasImages,
+            rasterized: false,
         };
     }
 
@@ -957,17 +841,49 @@ async function compressPdf(file, options = {}) {
     // ==============================================
 
     try {
+        const { removed, dictionaries } = prune(
+            source.context,
+        );
         const count = optimizeStreams(source);
+        const merged = mergeResources(
+            source.context,
+            dictionaries,
+        );
+        let fonts = 0;
+        try {
+            fonts = await subsetFonts(source, dictionaries);
+        } catch (error) {
+            console.warn(
+                "Keeping original fonts:",
+                error.message,
+            );
+        }
+        hasImages = source.context
+            .enumerateIndirectObjects()
+            .some(
+                ([, stream]) =>
+                    stream instanceof PDFRawStream &&
+                    getString(stream.dict, "Subtype") ===
+                        "/Image",
+            );
 
         const candidate = Buffer.from(
             await source.save(SAVE_OPTIONS),
         );
 
-        await consider(candidate, {
-            method: "Lossless PDF optimization",
+        const accepted = await consider(candidate, {
+            method: fonts
+                ? "PDF optimization with font subsetting"
+                : "Lossless PDF optimization",
             qualityPreserved: true,
         });
 
+        if (accepted)
+            stats = {
+                removedObjects: removed,
+                mergedResources: merged,
+                subsetFonts: fonts,
+            };
         console.log(
             "[Compression Engine] Streams optimized:",
             count,
@@ -979,7 +895,11 @@ async function compressPdf(file, options = {}) {
         );
     }
 
-    if (mode === "lossless" || best.length <= targetSize) {
+    if (
+        !hasImages ||
+        mode === "lossless" ||
+        best.length <= targetSize
+    ) {
         return getResult();
     }
 
@@ -999,6 +919,7 @@ async function compressPdf(file, options = {}) {
 
     // Reuse the lossless pass, never a previous lossy candidate.
     const losslessBytes = best;
+
     for (const profile of profiles) {
         try {
             console.log(
@@ -1032,9 +953,57 @@ async function compressPdf(file, options = {}) {
             });
 
             if (best.length <= targetSize) {
+                // Spend any remaining budget on a higher-resolution image.
+                // Always start with the lossless source, never recompress JPEG output.
+                const previous =
+                    profiles[profiles.indexOf(profile) - 1];
+                if (
+                    previous &&
+                    best.length < targetSize * 0.9
+                ) {
+                    const higher = {
+                        quality: Math.round(
+                            (previous.quality +
+                                profile.quality) /
+                                2,
+                        ),
+                        scale:
+                            (previous.scale + profile.scale) /
+                            2,
+                    };
+                    const retry =
+                        await loadPdf(losslessBytes);
+                    const retryResult = await optimizeImages(
+                        retry,
+                        higher,
+                    );
+                    if (retryResult.optimizedImages) {
+                        const bytes = Buffer.from(
+                            await retry.save(SAVE_OPTIONS),
+                        );
+                        if (
+                            bytes.length <= targetSize &&
+                            bytes.length > best.length
+                        ) {
+                            await consider(
+                                bytes,
+                                {
+                                    method: "Adaptive embedded image compression",
+                                    imageQuality:
+                                        higher.quality,
+                                    imageScale: higher.scale,
+                                    optimizedImages:
+                                        retryResult.optimizedImages,
+                                },
+                                true,
+                            );
+                        }
+                    }
+                }
                 return getResult();
             }
         } catch (error) {
+            if (best.length <= targetSize) return getResult();
             console.warn(
                 "[Compression Engine] Image profile failed:",
                 error.message,
@@ -1043,105 +1012,61 @@ async function compressPdf(file, options = {}) {
     }
 
     // ==============================================
-    // STAGE 3: TARGET-BASED PAGE COMPRESSION
-    // ==============================================
-
-    // Only Strong and Custom modes are permitted
-    // to rebuild pages as images.
-
-    const allowRasterization =
-        mode === "custom" || mode === "extreme";
-
-    if (!allowRasterization) {
-        return getResult();
-    }
-
-    console.log(
-        "[Compression Engine] Starting target-size fallback",
-    );
-
-    let loadingTask;
-
-    try {
-        const pdfjs = await getPdfJs();
-
-        loadingTask = pdfjs.getDocument({
-            data: new Uint8Array(original),
-
-            // Node's canvas renderer needs the bundled standard font outlines.
-            useSystemFonts: false,
-            standardFontDataUrl:
-                path.join(
-                    path.dirname(
-                        require.resolve("pdfjs-dist/package.json"),
-                    ),
-                    "standard_fonts",
-                ) + path.sep,
-            isEvalSupported: false,
-
-            CanvasFactory: NodeCanvasFactory,
-        });
-
-        const pdf = await loadingTask.promise;
-
-        for (const profile of PAGE_PROFILES) {
-            try {
-                console.log(
-                    "[Compression Engine] Trying:",
-                    `${profile.dpi} DPI`,
-                    `JPEG quality ${profile.quality}`,
+    // Only strong/custom modes may simplify decorative transparency.
+    if (mode === "extreme" || mode === "custom") {
+        try {
+            const {
+                compact,
+                sameText,
+            } = require("./compact.cjs");
+            const graphics = await loadPdf(losslessBytes);
+            if (await compact(graphics)) {
+                const base = Buffer.from(
+                    await graphics.save(SAVE_OPTIONS),
                 );
-
-                const candidate = await renderPages(
-                    pdf,
-                    profile,
-                );
-
-                console.log(
-                    "[Compression Engine] Candidate size:",
-                    formatSize(candidate.length),
-                );
-
-                await consider(candidate, {
-                    method: `Target-based page compression (${profile.dpi} DPI)`,
-
-                    qualityPreserved: false,
-
-                    imageQuality: profile.quality,
-
-                    imageScale: profile.dpi / 72,
-
+                let choice = {
+                    bytes: base,
                     optimizedImages: 0,
-
-                    rasterized: true,
-
-                    resolution: profile.dpi,
-                });
-
-                // Stop at the first successful target.
-                // This avoids unnecessarily reducing quality.
-
-                if (best.length <= targetSize) {
-                    break;
+                };
+                for (const p of profiles) {
+                    if (choice.bytes.length <= targetSize)
+                        break;
+                    const attempt = await loadPdf(base);
+                    const { optimizedImages } =
+                        await optimizeImages(attempt, p);
+                    if (!optimizedImages) continue;
+                    const bytes = Buffer.from(
+                        await attempt.save(SAVE_OPTIONS),
+                    );
+                    if (bytes.length < choice.bytes.length) {
+                        choice = {
+                            bytes,
+                            optimizedImages,
+                            imageScale: p.scale,
+                            imageQuality: p.quality,
+                        };
+                    }
                 }
-            } catch (error) {
-                console.warn(
-                    "[Compression Engine] Page profile failed:",
-                    error.message,
-                );
+                if (
+                    choice.bytes.length < best.length &&
+                    (await sameText(original, choice.bytes))
+                ) {
+                    await consider(choice.bytes, {
+                        ...choice,
+                        method: "Compact graphics with original PDF text",
+                        qualityPreserved: false,
+                    });
+                    stats.compactGraphics = true;
+                }
             }
-        }
-    } catch (error) {
-        console.error(
-            "[Compression Engine] Fallback failed:",
-            error.message,
-        );
-    } finally {
-        if (loadingTask) {
-            await loadingTask.destroy().catch(() => {});
+        } catch (error) {
+            console.warn(
+                "Keeping standard compression result:",
+                error.message,
+            );
         }
     }
-
+    // A size target must never turn selectable text into pixels.
     return getResult();
 }
 

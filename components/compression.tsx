@@ -38,8 +38,11 @@ type Stats = {
   imageQuality?: number;
   imageScale?: number;
   optimizedImages?: number;
-  rasterized?: boolean;
-  resolution?: number | null;
+  hasImages?: boolean;
+  removedObjects?: number;
+  mergedResources?: number;
+  subsetFonts?: number;
+  compactGraphics?: boolean;
 };
 
 export type CompressionBridge = {
@@ -167,8 +170,6 @@ export function Compression({
   const pct = clampTarget(Number(target));
 
   const isLossless = mode === "lossless";
-
-  const allowRasterization = mode === "custom" || mode === "extreme";
 
   const targetSize = file ? Math.floor(file.size * (1 - pct / 100)) : 0;
 
@@ -313,6 +314,9 @@ export function Compression({
   function getResultMessage() {
     if (!result) return "";
 
+    if (result.hasImages === false && !result.method.includes("signature")) {
+      return "No embedded images detected. Text and vector content were preserved. Text-only PDFs may already be compact.";
+    }
     if (result.reduction <= 0) {
       return "No smaller valid result was found. " + result.method;
     }
@@ -346,15 +350,12 @@ export function Compression({
         );
 
       case "extreme":
-        return (
-          "Uses aggressive image compression and " +
-          "page rebuilding when necessary."
-        );
+        return "Compresses images and may simplify backgrounds and font hinting to meet the target. PDF text stays selectable.";
 
       case "custom":
         return (
           "Attempts progressively stronger compression " +
-          "until the requested file size is reached " +
+          "and may simplify decorative graphics until the target is reached " +
           "or available profiles are exhausted."
         );
 
@@ -501,9 +502,7 @@ export function Compression({
               <Text style={s.processingTitle}>Compressing your PDF</Text>
 
               <Text style={s.processingDescription}>
-                {allowRasterization
-                  ? "Testing compression profiles to approach your requested file size. Pages may be rebuilt if embedded image compression is insufficient."
-                  : "Optimizing PDF streams and embedded images."}
+                Checking for embedded images and optimizing PDF streams.
               </Text>
 
               <Text style={s.processingDescription}>
@@ -693,33 +692,47 @@ export function Compression({
                 value={
                   result.reduction <= 0
                     ? "Original retained"
-                    : result.rasterized
-                      ? "Page-based compression"
-                      : result.qualityPreserved
-                        ? "Lossless"
+                    : result.qualityPreserved
+                      ? "Lossless"
+                      : result.compactGraphics
+                        ? "Compact graphics"
                         : "Embedded image compression"
                 }
               />
 
-              {!result.rasterized && (
+              <StatRow
+                label="Embedded images detected"
+                value={result.hasImages ? "Yes" : "No"}
+              />
+              {!!result.removedObjects && (
                 <StatRow
-                  label="Images optimized"
-                  value={result.optimizedImages ?? 0}
+                  label="Unused objects removed"
+                  value={result.removedObjects}
                 />
               )}
-
-              {result.rasterized && (
-                <>
-                  <StatRow label="Pages rebuilt" value={result.pages} />
-
-                  {result.resolution != null && (
-                    <StatRow
-                      label="Requested page resolution"
-                      value={`${result.resolution} DPI`}
-                    />
-                  )}
-                </>
+              {!!result.mergedResources && (
+                <StatRow
+                  label="Duplicate resources merged"
+                  value={result.mergedResources}
+                />
               )}
+              {result.compactGraphics && (
+                <Text style={s.methodText}>
+                  Simplified decorative backgrounds and optimized embedded
+                  fonts. Text positions and links were checked against the
+                  original. Review images and fine details before sharing.
+                </Text>
+              )}
+              {!!result.subsetFonts && (
+                <StatRow
+                  label="Fonts reduced to used glyphs"
+                  value={result.subsetFonts}
+                />
+              )}
+              <StatRow
+                label="Images recompressed"
+                value={result.optimizedImages ?? 0}
+              />
 
               {result.qualityPreserved === false &&
                 result.imageQuality !== undefined && (
@@ -730,7 +743,6 @@ export function Compression({
                 )}
 
               {result.qualityPreserved === false &&
-                !result.rasterized &&
                 result.imageScale !== undefined && (
                   <StatRow
                     label="Image scaling profile"
@@ -743,31 +755,6 @@ export function Compression({
                   Quality and resolution values describe encoder settings, not
                   measured visual quality.
                 </Text>
-              )}
-
-              {/* Rasterization warning */}
-
-              {result.rasterized && (
-                <View style={s.warningNotice}>
-                  <Text style={s.warningTitle}>
-                    Page-based compression applied
-                  </Text>
-
-                  <Text style={s.warningNoticeText}>
-                    The PDF pages were rebuilt as compressed images to reduce
-                    file size.
-                  </Text>
-
-                  <Text style={s.warningNoticeText}>
-                    Searchable text, selectable text, links, forms, bookmarks
-                    and interactive features may no longer be available.
-                  </Text>
-
-                  <Text style={s.warningNoticeText}>
-                    Review the compressed PDF before sharing or replacing any
-                    existing copy.
-                  </Text>
-                </View>
               )}
 
               {/* Result status */}
@@ -954,9 +941,7 @@ export function Compression({
             <Text style={s.qualityTitle}>
               {isLossless
                 ? "Lossless optimization"
-                : allowRasterization
-                  ? "Target-based compression"
-                  : "Quality-aware compression"}
+                : "Text-preserving compression"}
             </Text>
 
             <Text style={s.qualityText}>{getQualityDescription()}</Text>
@@ -972,58 +957,20 @@ export function Compression({
                 </Text>
               )}
 
-              {allowRasterization ? (
-                <>
-                  <Text style={s.qualityFeature}>
-                    ✓ Adaptive page compression fallback
-                  </Text>
-
-                  <Text style={s.qualityFeature}>
-                    ✓ Progressive resolution adjustment
-                  </Text>
-
-                  <Text style={s.qualityFeature}>
-                    ✓ Stops when the target is reached
-                  </Text>
-                </>
-              ) : (
-                <>
-                  <Text style={s.qualityFeature}>
-                    ✓ No whole-page rasterization
-                  </Text>
-
-                  <Text style={s.qualityFeature}>
-                    ✓ Existing text intended to be retained
-                  </Text>
-                </>
-              )}
+              <Text style={s.qualityFeature}>
+                Existing PDF text stays sharp and selectable
+              </Text>
 
               <Text style={s.qualityFeature}>✓ Private offline processing</Text>
             </View>
           </View>
 
-          {/* Important fallback warning */}
-
-          {allowRasterization && (
-            <View style={s.warningNotice}>
-              <Text style={s.warningTitle}>
-                Important compression information
-              </Text>
-
-              <Text style={s.warningNoticeText}>
-                This mode prioritizes your requested file size. If normal
-                compression is insufficient, PDF pages may be converted into
-                compressed images.
-              </Text>
-
-              <Text style={s.warningNoticeText}>
-                Text may become less sharp or lose searchability. Links, forms
-                and interactive features may also be lost.
-              </Text>
-
-              <Text style={s.warningNoticeText}>
-                Choose High quality or Recommended compression if retaining
-                searchable text and PDF structure is more important.
+          {!isLossless && (
+            <View style={s.infoBox}>
+              <Text style={s.infoTitle}>Scanned documents</Text>
+              <Text style={s.infoText}>
+                Words in a scan or screenshot are part of the image. Choose
+                Lossless to keep those pixels unchanged.
               </Text>
             </View>
           )}
@@ -1039,8 +986,8 @@ export function Compression({
             </Text>
 
             <Text style={s.infoText}>
-              The engine retains the smallest valid candidate found without
-              overwriting your original PDF.
+              The engine tries to meet your size target while preserving PDF
+              text. If it cannot, it offers the smallest valid result it found.
             </Text>
 
             <Text style={s.infoText}>

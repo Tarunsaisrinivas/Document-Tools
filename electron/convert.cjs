@@ -48,6 +48,11 @@ async function command(bin, args) {
     }
 }
 async function pdfRows(file) {
+    // Initialize PDF.js here independently of the compression engine.
+    const { DOMMatrix, ImageData, Path2D } = require("@napi-rs/canvas");
+    globalThis.DOMMatrix ??= DOMMatrix;
+    globalThis.ImageData ??= ImageData;
+    globalThis.Path2D ??= Path2D;
     const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
     const doc = await pdfjs.getDocument({
         data: new Uint8Array(await fs.readFile(file)),

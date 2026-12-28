@@ -13,6 +13,7 @@
     "dist:win": "npm run export && electron-builder --win",
     "dist:mac": "npm run export && electron-builder --mac",
     "dist:linux": "npm run export && electron-builder --linux",
+    "test:compression": "node --test tests/compression.cjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
@@ -29,6 +30,7 @@
     "expo-router": "~6.0.0",
     "expo-sharing": "~14.0.8",
     "fast-xml-parser": "^5.3.0",
+    "harfbuzzjs": "0.4.13",
     "jszip": "^3.10.1",
     "mammoth": "^1.9.0",
     "pdf-lib": "^1.17.1",
